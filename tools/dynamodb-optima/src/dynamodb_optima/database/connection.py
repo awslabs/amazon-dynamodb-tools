@@ -398,6 +398,16 @@ class DatabaseManager:
                 connection in self._connections
                 and connection not in self._available_connections
             ):
+                # DuckDB 2.x keeps a result pending until a fetch returns no
+                # rows, so a caller that used fetchone() leaves the connection
+                # unusable for register()/execute() by the next borrower
+                # ("Resource In Use Error"). Drop any pending result first.
+                abort = getattr(connection, "abort", None)
+                if abort is not None:
+                    try:
+                        abort()
+                    except Exception as e:
+                        logger.warning(f"Could not clear pending result: {e}")
                 self._available_connections.append(connection)
 
                 logger.debug(
