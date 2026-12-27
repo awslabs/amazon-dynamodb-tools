@@ -134,6 +134,37 @@ Collecting metrics: ████████████████████
 ✓ Collected metrics for 45 tables across 3 regions
 ```
 
+#### Repair missing operation metrics
+
+Before [#369](https://github.com/awslabs/amazon-dynamodb-tools/pull/369),
+compaction could keep only one DynamoDB operation at a timestamp. Upgrading
+prevents further loss. Incremental collection can still skip older gaps once
+recent samples exist. Avoid `collect --truncate` for a targeted repair because
+it removes the entire lake.
+
+Use the AWS credentials for the account that owns the discovered table.
+Choose a UTC window with an inclusive start and exclusive end, both on
+whole hours. For example, to replay the previous UTC day:
+
+```bash
+day=$(python -c 'from datetime import datetime, timedelta, timezone; print(datetime.now(timezone.utc).date() - timedelta(days=1))')
+dynamodb-optima backfill --region us-east-1 --table orders --start "$day" --end "$(date -u +%F)"
+```
+
+This requests `SuccessfulRequestLatency` for the six table operations in
+comprehensive collection, including Average, Maximum and SampleCount.
+It does not fetch index metrics or infer traffic from missing samples.
+[CloudWatch retention](https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_GetMetricData.html)
+limits one-minute data to 15 days and five-minute data to 63 days. The
+command reports skipped hours and fails if no full hours remain. Older
+hourly aggregates cannot restore the original resolution. CloudWatch
+API charges may apply.
+
+Each page is saved before requesting the next. If interrupted, repeat the
+same command. Reads and compaction keep the latest value for each series
+and timestamp. Reported counts include re-fetched points. An empty result
+does not establish that a table had no traffic.
+
 ### Step 3: Run Analysis (1-5 minutes)
 
 Generate cost optimization recommendations:
