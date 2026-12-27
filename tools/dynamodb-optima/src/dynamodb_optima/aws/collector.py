@@ -1116,32 +1116,12 @@ class CloudWatchCollector(StateManagerMixin):
     # OPTIMIZED CLOUDWATCH API BATCHING METHODS (Task 5.1)
     # ========================================================================
 
-    async def _collect_with_batch_api(
-        self,
-        cloudwatch,
+    @staticmethod
+    def _build_metric_queries(
         resources: List[Dict[str, Any]],
         metric_configs: List[MetricConfiguration],
-        start_time: datetime,
-        end_time: datetime,
-        region: str
-    ) -> int:
-        """
-        Collect metrics using GetMetricData batch API with streaming flush.
-        
-        Metrics are progressively flushed to database during collection instead of
-        accumulating in memory. This prevents OOM on large collections.
-        
-        Args:
-            cloudwatch: CloudWatch client
-            resources: List of resources to collect
-            metric_configs: Metrics to collect
-            start_time: Collection start time
-            end_time: Collection end time
-            region: AWS region
-            
-        Returns:
-            Total count of metrics collected (already flushed to database)
-        """
+        region: str,
+    ) -> tuple[list[dict], dict]:
         # Build all metric queries for batching
         metric_queries = []
         query_metadata = {}
@@ -1191,6 +1171,38 @@ class CloudWatchCollector(StateManagerMixin):
                             "period": period,
                             "region": region,
                         }
+
+        return metric_queries, query_metadata
+
+    async def _collect_with_batch_api(
+        self,
+        cloudwatch,
+        resources: List[Dict[str, Any]],
+        metric_configs: List[MetricConfiguration],
+        start_time: datetime,
+        end_time: datetime,
+        region: str
+    ) -> int:
+        """
+        Collect metrics using GetMetricData batch API with streaming flush.
+
+        Metrics are progressively flushed to database during collection instead of
+        accumulating in memory. This prevents OOM on large collections.
+
+        Args:
+            cloudwatch: CloudWatch client
+            resources: List of resources to collect
+            metric_configs: Metrics to collect
+            start_time: Collection start time
+            end_time: Collection end time
+            region: AWS region
+
+        Returns:
+            Total count of metrics collected (already flushed to database)
+        """
+        metric_queries, query_metadata = self._build_metric_queries(
+            resources, metric_configs, region
+        )
 
         # Track total metrics collected
         total_metrics_collected = 0
@@ -1259,6 +1271,80 @@ class CloudWatchCollector(StateManagerMixin):
                 logger.error(f"Batch API call failed: {e}")
         
         return total_metrics_collected
+
+    async def backfill_operation_metrics(
+        self, client, resource: dict, period: int, start: datetime, end: datetime
+    ) -> int:
+        """Persist each page separately. A retry can safely overlap earlier writes."""
+        from dataclasses import replace
+        from uuid import uuid4
+
+        from ..database import lake
+
+        # A single table, one resolution and six operations fit in one
+        # GetMetricData request. SampleCount gives requests per operation.
+        configs = [
+            replace(
+                config,
+                periods=[period],
+                statistics=["Average", "Maximum", "SampleCount"],
+            )
+            for config in self.get_metric_configurations(comprehensive=True)
+            if config.operation and config.metric_name == "SuccessfulRequestLatency"
+        ]
+        queries, metadata = self._build_metric_queries(
+            [resource], configs, resource["region"]
+        )
+        params = {"MetricDataQueries": queries, "StartTime": start, "EndTime": end}
+        pending = set(metadata)
+        seen_tokens = set()
+        count = 0
+        while True:
+            response = await client.get_metric_data(**params)
+            token = response.get("NextToken")
+            if token in seen_tokens:
+                raise CollectionError("CloudWatch repeated its pagination token")
+            for result in response["MetricDataResults"]:
+                key = result["Id"]
+                status = result["StatusCode"]
+                if key not in metadata:
+                    raise CollectionError(f"Unexpected CloudWatch query ID {key}")
+                if status == "Complete":
+                    pending.discard(key)
+                elif status == "PartialData" and token:
+                    pending.add(key)
+                else:
+                    messages = " ".join(
+                        m.get("Value", "") for m in result.get("Messages", [])
+                    )
+                    raise CollectionError(
+                        f"CloudWatch query {key} returned {status} {messages}".rstrip()
+                    )
+                if len(result.get("Timestamps", [])) != len(result.get("Values", [])):
+                    raise CollectionError(f"Mismatched timestamps and values for {key}")
+            if not token and pending:
+                raise CollectionError(
+                    f"Incomplete CloudWatch results for {sorted(pending)}"
+                )
+
+            points = self._process_batch_response(response, metadata)
+            if any(not start <= point.timestamp < end for point in points):
+                raise CollectionError(
+                    "CloudWatch returned data outside the requested window"
+                )
+            for point in points:
+                if point.statistic != "SampleCount":
+                    point.unit = "Milliseconds"
+            if points:
+                # A run ID names a landing file. Reusing one replaces earlier pages.
+                lake.write_metrics(
+                    [vars(point) for point in points], run_id=uuid4().hex
+                )
+                count += len(points)
+            if not token:
+                return count
+            seen_tokens.add(token)
+            params["NextToken"] = token
 
     def _get_latest_timestamps_for_resource(
         self,

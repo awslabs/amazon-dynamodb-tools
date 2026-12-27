@@ -13,6 +13,7 @@ import click
 from .commands.analysis.analyze_capacity import analyze_capacity as analyze_capacity_cmd
 from .commands.analysis.analyze_table_class import analyze_table_class as analyze_table_class_cmd
 from .commands.analysis.analyze_utilization import analyze_utilization as analyze_utilization_cmd
+from .commands.backfill import backfill
 from .commands.collect import collect as collect_cmd
 from .commands.collect_cur import collect_cur as collect_cur_cmd
 from .commands.core.checkpoints import checkpoints
@@ -69,6 +70,7 @@ main.add_command(version)
 # Add real discover and collect commands (Phase 1 & 2)
 main.add_command(discover_cmd)
 main.add_command(collect_cmd)
+main.add_command(backfill)
 
 # Add CUR collection command (Phase 4B)
 main.add_command(collect_cur_cmd, name="collect-cur")
