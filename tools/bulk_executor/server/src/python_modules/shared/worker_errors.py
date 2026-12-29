@@ -107,9 +107,14 @@ def record_understood_failure(error_accumulator, message):
     error_accumulator.add([(message, None)])
 
 
-def raise_first_worker_error(error_accumulator):
+def raise_first_worker_error(error_accumulator, message_prefix=None):
     """Surface the first recorded failure, if any. Called by the driver after
-    collect()/foreachPartition."""
+    collect()/foreachPartition.
+
+    `message_prefix` is for a verb that can say how far it got before failing, e.g.
+    "Deleted 35 of 60 items before failing." It goes at the start of the one-line
+    reason, because the reason can be cut from the end when it is shown.
+    """
     if not error_accumulator.value:
         return
 
@@ -117,6 +122,8 @@ def raise_first_worker_error(error_accumulator):
     # A traceback is recorded only for what we did not understand, so its presence
     # is the classification. A bare string predates the helpers above and carries none.
     message, detail = entry if isinstance(entry, tuple) else (str(entry), None)
+    if message_prefix:
+        message = f"{message_prefix} {message}"
 
     if detail:
         print(UNEXPECTED_FAILURE_BANNER)

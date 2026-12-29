@@ -189,7 +189,8 @@ def run(job, spark_context, glue_context, parsed_args):
             keys = get_table_keys(DYNAMO_DB_TABLE_NAME)
 
             def delete_partition(monitor_options, partition, shared_config,
-                                 failure_accumulator, delete_error_accumulator):
+                                 failure_accumulator, delete_error_accumulator,
+                                 deleted_accumulator):
                 # Failures are counted into the accumulator so the driver can tell the
                 # user how many there were, and only the first few are logged per
                 # partition. This runs in a worker, so nothing printed here reaches the
@@ -212,26 +213,53 @@ def run(job, spark_context, glue_context, parsed_args):
                 ))
 
                 table = dynamodb_resource.Table(DYNAMO_DB_TABLE_NAME)
+
+                # batch_writer sends 25 items at a time, and a send can be denied or
+                # throttled, so count what DynamoDB accepted: each BatchWriteItem
+                # response, less the UnprocessedItems it handed back. This lets the
+                # driver say how many were deleted when the job fails.
+                deleted = 0
+
+                def remember_request_size(params, context, **kwargs):
+                    context['bulk_requested'] = sum(
+                        len(requests) for requests in params['RequestItems'].values())
+
+                def count_deleted(http_response, parsed, context, **kwargs):
+                    nonlocal deleted
+                    # after-call also runs for an error response; none of it was deleted.
+                    if http_response.status_code >= 300 or 'Error' in parsed:
+                        return
+                    unprocessed = sum(
+                        len(requests) for requests in parsed.get('UnprocessedItems', {}).values())
+                    deleted += context['bulk_requested'] - unprocessed
+
+                events = table.meta.client.meta.events
+                events.register('provide-client-params.dynamodb.BatchWriteItem', remember_request_size)
+                events.register('after-call.dynamodb.BatchWriteItem', count_deleted)
+
                 try:
                     with table.batch_writer() as batch:
                         for record in partition:
-                            # Set before the try so the failure path never reports a
-                            # stale key from the previous iteration -- and never trips
-                            # over an unbound name when json.loads is what failed.
-                            key = None
+                            # Only a bad record is a per-item failure. Parsing is all
+                            # this guards: delete_item is outside it, because
+                            # batch_writer sends its 25 buffered items from inside
+                            # delete_item, and an error there is about the whole batch.
                             try:
                                 item = json.loads(record)
                                 key = {k: item[k] for k in keys}
-                                batch.delete_item(Key=key)
                             except Exception as e:
-                                # The key, not the item: an item can be 400 KB, and a
-                                # systemic failure would log one per row.
-                                failures.report(key if key else record[:200], e)
+                                # The record's start, not the item: an item can be 400 KB,
+                                # and a systemic failure would log one per row.
+                                failures.report(record[:200], e)
+                                continue
+                            batch.delete_item(Key=key)
                 except Exception as e:
-                    # batch_writer buffers 25 items and flushes on exit, so a denied or
-                    # throttled write raises here, outside the per-item handler above.
+                    # A denied or throttled batch_writer flush raises from delete_item or
+                    # when the with block exits to send what is left; either way it
+                    # fails the job, rather than counting a lost batch as one failure.
                     record_worker_failure(delete_error_accumulator, e, "Error during delete")
                 finally:
+                    deleted_accumulator.add(deleted)
                     rate_limiter_worker.shutdown()
 
             if needsRepartitioning:
@@ -258,16 +286,20 @@ def run(job, spark_context, glue_context, parsed_args):
             monitor_options = get_dynamodb_throughput_configs(parsed_args, DYNAMO_DB_TABLE_NAME, modes=["write"], format="monitor")
             delete_failure_accumulator = spark_context.accumulator(0)
             delete_error_accumulator = spark_context.accumulator([], ListAccumulator())
+            deleted_accumulator = spark_context.accumulator(0)
             try:
                 records.toJSON().foreachPartition(
-                    lambda partition: delete_partition(monitor_options, partition, rate_limiter_shared_config, delete_failure_accumulator, delete_error_accumulator)
+                    lambda partition: delete_partition(monitor_options, partition, rate_limiter_shared_config, delete_failure_accumulator, delete_error_accumulator, deleted_accumulator)
                 )
             finally:
                 rate_limiter_aggregator.shutdown()
 
             # A batch-level failure means the delete did not do what was asked, so it
             # is fatal rather than a count to report.
-            raise_first_worker_error(delete_error_accumulator)
+            # The count leads the sentence because driver_errors cuts a long one from the end.
+            raise_first_worker_error(
+                delete_error_accumulator,
+                message_prefix=f"Deleted {deleted_accumulator.value:,} of {count:,} items before failing.")
 
             # Report failures rather than claiming every matched item was deleted. The
             # per-item detail is in the executor logs, which the console never shows.
