@@ -1163,6 +1163,259 @@ class TestDeletePartition:
         assert cfg.retries['total_max_attempts'] == 50
 
 
+# --- delete_partition with a real boto3 batch_writer ----------------------------
+
+class _FakeBatchWriteItem:
+    """Answers BatchWriteItem in place of the network, via botocore's before-send event.
+
+    The real boto3 batch_writer sits in front of it, so the buffering (25 requests per
+    call, resending UnprocessedItems on the next flush) is the real thing. That is the
+    point: the bug lives in where the batch_writer flushes, which a mocked batch_writer
+    cannot show.
+
+    A request whose keys include anything in `denied` gets an AccessDeniedException.
+    The first `unprocessed_first` items of the first successful request come back as
+    UnprocessedItems. The request numbered `invalid_on_request` (1-based) gets a
+    ValidationException, which no verb expects. `remaining` is every key not yet deleted.
+    """
+
+    def __init__(self, keys, denied=(), unprocessed_first=0, invalid_on_request=None):
+        self.remaining = set(keys)
+        self.denied = set(denied)
+        self.unprocessed_first = unprocessed_first
+        self.invalid_on_request = invalid_on_request
+        self.request_sizes = []
+
+    def __call__(self, request, **kwargs):
+        from botocore.awsrequest import AWSResponse
+
+        class Raw:
+            def __init__(self, body):
+                self.body = body
+
+            def stream(self, *args, **kwargs):
+                yield self.body
+
+        (table_requests,) = json.loads(request.body)['RequestItems'].values()
+        keys = [r['DeleteRequest']['Key']['pk']['S'] for r in table_requests]
+        self.request_sizes.append(len(keys))
+
+        if self.denied & set(keys):
+            body = {'__type': 'com.amazon.coral.service#AccessDeniedException',
+                    'Message': 'User is not authorized to perform: dynamodb:BatchWriteItem'}
+            return AWSResponse(request.url, 400, {}, Raw(json.dumps(body).encode()))
+        if len(self.request_sizes) == self.invalid_on_request:
+            body = {'__type': 'com.amazon.coral.service#ValidationException',
+                    'Message': 'The provided key element does not match the schema'}
+            return AWSResponse(request.url, 400, {}, Raw(json.dumps(body).encode()))
+
+        unprocessed, keys = keys[:self.unprocessed_first], keys[self.unprocessed_first:]
+        self.unprocessed_first = 0
+        self.remaining -= set(keys)
+        body = {'UnprocessedItems': {}}
+        if unprocessed:
+            body['UnprocessedItems'] = {'del-table': [
+                {'DeleteRequest': {'Key': {'pk': {'S': k}}}} for k in unprocessed]}
+        return AWSResponse(request.url, 200, {}, Raw(json.dumps(body).encode()))
+
+
+class _FakeAccumulator:
+    """Spark's accumulator, minus Spark: add() merges into value."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def add(self, amount):
+        if isinstance(self.value, list):
+            self.value.extend(amount)
+        else:
+            self.value += amount
+
+
+class TestDeletePartitionBatching:
+    """delete_partition runs inside run()'s foreachPartition, so each test drives run()
+    with the partitions' records, a real boto3 session and a fake BatchWriteItem.
+
+    The batch_writer flushes inside delete_item every 25 records, and once more when
+    the `with` block exits. Whichever flush a denial or throttle lands on, the job must
+    fail with the cause rather than count a lost batch of 25 as one failed item.
+    """
+
+    @pytest.fixture(autouse=True)
+    def real_error_helpers(self, monkeypatch):
+        """tests/server/conftest.py mocks shared.errors; restore what the worker
+        classification reads."""
+        from python_modules.shared import worker_errors
+
+        def get_error_code(e):
+            return getattr(e, 'response', {}).get('Error', {}).get('Code')
+
+        def get_error_message(e):
+            return getattr(e, 'response', {}).get('Error', {}).get('Message') or str(e)
+
+        monkeypatch.setattr(worker_errors, 'get_error_code', get_error_code)
+        monkeypatch.setattr(worker_errors, 'get_error_message', get_error_message)
+        monkeypatch.setattr(find_module, 'get_error_message', get_error_message)
+        monkeypatch.setattr(find_module, 'ListAccumulator', MagicMock(), raising=False)
+
+    def _run_delete(self, monkeypatch, table_info_mocks, pricing_mock,
+                    boto3_session_mock, server, partitions):
+        """Run the delete verb over `partitions` (lists of JSON lines). Returns the
+        failure accumulator; raises whatever the driver raises."""
+        import boto3
+        session = boto3.session.Session(
+            aws_access_key_id='AKIDEXAMPLE', aws_secret_access_key='secret',
+            region_name='us-east-1')
+        session.events.register('before-send.dynamodb.BatchWriteItem', server)
+
+        class Worker:
+            def __init__(self, **kwargs):
+                pass
+
+            def get_session(self):
+                return session
+
+            def shutdown(self):
+                pass
+
+        monkeypatch.setattr(find_module, 'RateLimiterWorker', Worker)
+        monkeypatch.setattr(find_module, 'RateLimiterSharedConfig', MagicMock())
+        monkeypatch.setattr(find_module, 'RateLimiterAggregator', MagicMock())
+        find_module.boto3.client.return_value.describe_table.return_value = {
+            'Table': {'KeySchema': [{'AttributeName': 'pk', 'KeyType': 'HASH'}]}}
+
+        df = MagicMock()
+        df.count.return_value = sum(len(p) for p in partitions)
+        df.cache.return_value = df
+        df.toJSON.return_value.foreachPartition = \
+            lambda fn: [fn(iter(p)) for p in partitions]
+        monkeypatch.setattr(find_module, 'read_dynamodb_dataframe', lambda *a, **k: df)
+
+        accumulators = []
+
+        def accumulator(value, param=None):
+            accumulators.append(_FakeAccumulator(value))
+            return accumulators[-1]
+
+        spark_context = MagicMock()
+        spark_context.accumulator = accumulator
+        args = {'splits': '200', 'table': 'del-table', 'where': None, 'orderby': None,
+                'limit': None, 'XAction': 'delete', 's3-bucket-name': 'bucket',
+                'JOB_RUN_ID': 'run-1'}
+        try:
+            find_module.run(MagicMock(), spark_context, MagicMock(), args)
+        finally:
+            self.failure_accumulator = accumulators[0]
+
+    @staticmethod
+    def _records(count):
+        return [json.dumps({'pk': f'k{i:03d}', 'data': 'x'}) for i in range(count)]
+
+    def test_batch_denied_inside_the_loop_fails_the_job_when_the_flush_is_in_delete_item(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock, capsys
+    ):
+        records = self._records(60)
+        server = _FakeBatchWriteItem([f'k{i:03d}' for i in range(60)], denied={'k005'})
+
+        with pytest.raises(find_module.BulkExecutorError) as raised:
+            self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                             boto3_session_mock, server, [records])
+
+        assert str(raised.value) == (
+            'Deleted 0 of 60 items before failing. Error during delete: '
+            'User is not authorized to perform: dynamodb:BatchWriteItem')
+        assert self.failure_accumulator.value == 0, \
+            "a lost batch is not one failed item"
+        assert len(server.remaining) == 60
+        assert 'Deleted 0 items' not in capsys.readouterr().out
+
+    def test_batch_denied_in_the_final_flush_reports_how_many_were_deleted(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock
+    ):
+        server = _FakeBatchWriteItem([f'k{i:03d}' for i in range(60)], denied={'k055'})
+
+        with pytest.raises(find_module.BulkExecutorError) as raised:
+            self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                             boto3_session_mock, server, [self._records(60)])
+
+        assert str(raised.value).startswith(
+            'Deleted 50 of 60 items before failing. Error during delete: ')
+        assert server.request_sizes == [25, 25, 10]
+        assert server.remaining == {f'k{i:03d}' for i in range(50, 60)}, \
+            "the 50 counted are the 50 gone: the denied request is not counted"
+
+    def test_unprocessed_items_are_not_counted_as_deleted(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock
+    ):
+        """5 of the first 25 come back unprocessed and are resent with the next batch;
+        the last batch is denied. Deleted = 20 + 25 = 45, not the 50 sent and accepted."""
+        server = _FakeBatchWriteItem(
+            [f'k{i:03d}' for i in range(60)], denied={'k059'}, unprocessed_first=5)
+
+        with pytest.raises(find_module.BulkExecutorError) as raised:
+            self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                             boto3_session_mock, server, [self._records(60)])
+
+        assert str(raised.value).startswith(
+            'Deleted 45 of 60 items before failing. Error during delete: ')
+        assert server.request_sizes == [25, 25, 15]
+        assert len(server.remaining) == 15
+
+    def test_unprocessed_items_are_resent_and_the_job_succeeds(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock, capsys
+    ):
+        server = _FakeBatchWriteItem(
+            [f'k{i:03d}' for i in range(60)], unprocessed_first=5)
+
+        self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                         boto3_session_mock, server, [self._records(60)])
+
+        assert server.remaining == set()
+        assert 'Deleted 60 items' in capsys.readouterr().out
+
+    def test_unexpected_batch_error_keeps_its_traceback_and_gets_the_count(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock, capsys
+    ):
+        """Not an environmental code, so not understood: stays an Exception."""
+        server = _FakeBatchWriteItem([f'k{i:03d}' for i in range(30)], invalid_on_request=2)
+
+        with pytest.raises(Exception) as raised:
+            self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                             boto3_session_mock, server, [self._records(30)])
+
+        assert not isinstance(raised.value, find_module.BulkExecutorError)
+        assert str(raised.value).startswith(
+            'Deleted 25 of 30 items before failing. Error during delete: ClientError: The provided key element')
+        assert 'Traceback' in capsys.readouterr().out
+
+    def test_malformed_records_are_counted_and_the_rest_are_deleted(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock, capsys
+    ):
+        records = self._records(30)
+        records.insert(3, '{not json')
+        records.insert(10, json.dumps({'data': 'no key attribute'}))
+        server = _FakeBatchWriteItem([f'k{i:03d}' for i in range(30)])
+
+        self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                         boto3_session_mock, server, [records])
+
+        out = capsys.readouterr().out
+        assert 'Deleted 30 items, 2 failed' in out
+        assert self.failure_accumulator.value == 2
+        assert server.remaining == set()
+
+    def test_empty_partition_and_repeated_malformed_lines_do_not_stop_the_job(
+        self, monkeypatch, table_info_mocks, pricing_mock, boto3_session_mock, capsys
+    ):
+        server = _FakeBatchWriteItem([])
+
+        self._run_delete(monkeypatch, table_info_mocks, pricing_mock,
+                         boto3_session_mock, server, [[], ['{not json', '{not json']])
+
+        assert 'Deleted 0 items, 2 failed' in capsys.readouterr().out
+        assert server.request_sizes == [], "nothing valid, so nothing is sent"
+
+
 # --- run(): defaults ----------------------------------------------------------
 
 @pytest.mark.skip(reason="Asserts against legacy DynamicFrame code path; verb now goes through python_modules.shared.glue_connector wrapper. Followup: rewrite to assert against the wrapper boundary.")

@@ -4,7 +4,8 @@ Covers classify_failure (understood AWS codes, AWS's own authorization wording,
 BulkExecutorError passthrough, everything else unexpected), record_worker_failure
 (message shape, the understood= override, whether a traceback is captured),
 record_understood_failure, and raise_first_worker_error (nothing recorded, understood,
-unexpected, and the bare-string fallback).
+unexpected, the bare-string fallback, and the optional message_prefix a verb uses to say
+how far it got before failing).
 
 The visible contract these protect: an understood failure raises BulkExecutorError, so
 root.py exits with one sentence and no traceback; an unexpected one stays an ordinary
@@ -205,3 +206,47 @@ class TestRaiseFirstWorkerError:
 
         with pytest.raises(BulkExecutorError, match='something went wrong'):
             raise_first_worker_error(acc)
+
+    def test_message_prefix_leads_an_understood_failure(self, capsys):
+        acc = FakeAccumulator()
+        record_understood_failure(acc, 'Error during delete: not authorized')
+
+        with pytest.raises(BulkExecutorError) as raised:
+            raise_first_worker_error(
+                acc, message_prefix='Deleted 35 of 60 items before failing.')
+
+        assert str(raised.value) == (
+            'Deleted 35 of 60 items before failing. Error during delete: not authorized')
+        assert capsys.readouterr().out == ''
+
+    def test_message_prefix_leads_an_unexpected_failure_and_the_traceback_is_unchanged(
+        self, capsys
+    ):
+        acc = FakeAccumulator()
+        try:
+            raise KeyError('pk')
+        except KeyError as e:
+            record_worker_failure(acc, e, 'Error during delete')
+
+        with pytest.raises(Exception) as raised:
+            raise_first_worker_error(
+                acc, message_prefix='Deleted 35 of 60 items before failing.')
+
+        assert not isinstance(raised.value, BulkExecutorError)
+        assert str(raised.value) == (
+            "Deleted 35 of 60 items before failing. Error during delete: KeyError: 'pk'")
+        out = capsys.readouterr().out
+        assert UNEXPECTED_FAILURE_BANNER in out and 'Traceback' in out
+        assert 'Deleted 35' not in out, "the prefix belongs to the one-line reason"
+
+    def test_message_prefix_leads_a_bare_string_failure(self):
+        acc = FakeAccumulator()
+        acc.add(['something went wrong'])
+
+        with pytest.raises(BulkExecutorError) as raised:
+            raise_first_worker_error(acc, message_prefix='Deleted 1 of 2 items before failing.')
+
+        assert str(raised.value) == 'Deleted 1 of 2 items before failing. something went wrong'
+
+    def test_message_prefix_is_ignored_when_nothing_failed(self):
+        raise_first_worker_error(FakeAccumulator(), message_prefix='Deleted 60 of 60 items before failing.')
